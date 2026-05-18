@@ -7,8 +7,9 @@ import numpy as np
 from PIL import Image
 from transformers import CLIPProcessor, CLIPModel
 
+
 class CLIPScoreNode:
-    """Calculates true CLIP cosine similarity between prompt and image."""
+    """Calculates CLIP cosine similarity with simple prompt chunking."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -35,51 +36,71 @@ class CLIPScoreNode:
 
     def calculate_clip_score(self, image, prompt, model_name):
         try:
-            # Load CLIP (cached after first run)
+            # Load CLIP
             model = CLIPModel.from_pretrained(model_name)
             processor = CLIPProcessor.from_pretrained(model_name)
-            
+
             # Handle ComfyUI IMAGE: [B,H,W,C] or [H,W,C]
             if len(image.shape) == 4:
-                img = image[0]  # First from batch
+                img = image[0]
             else:
                 img = image
-            
-            # [H,W,C] float32 [0,1] → numpy uint8 → PIL RGB
+
+            # Convert to PIL
             img_np = (img.cpu().numpy() * 255).astype(np.uint8)
-            if img_np.shape[-1] == 4:  # RGBA → RGB
+            if img_np.shape[-1] == 4:
                 img_np = img_np[:, :, :3]
-            pil_image = Image.fromarray(img_np, mode='RGB')
-            
-            # GPU inference
-            device = next(model.parameters()).device
-            inputs = processor(text=[prompt], images=pil_image, return_tensors="pt", padding=True)
-            inputs = {k: v.to(device) for k, v in inputs.items()}
+            pil_image = Image.fromarray(img_np, mode="RGB")
+
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             model.to(device)
-            
-            # Raw CLIP score: cosine similarity of normalized embeddings
+
+            chunks = [prompt[i:i + 200] for i in range(0, len(prompt), 200)]
+            scores = []
+
             with torch.no_grad():
-                outputs = model(**inputs)
-                image_embeds = outputs.image_embeds
-                text_embeds = outputs.text_embeds
-                
-                # L2 normalize + cosine similarity (standard CLIP score)
-                image_embeds /= image_embeds.norm(p=2, dim=-1, keepdim=True) + 1e-8
-                text_embeds /= text_embeds.norm(p=2, dim=-1, keepdim=True) + 1e-8
-                score = (image_embeds @ text_embeds.T)[0, 0].item()
-            
+                for chunk in chunks:
+                    inputs = processor(
+                        text=[chunk],
+                        images=pil_image,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
+                        max_length=77,
+                    )
+
+                    inputs = {k: v.to(device) for k, v in inputs.items()}
+
+                    outputs = model(**inputs)
+
+                    image_embeds = outputs.image_embeds
+                    text_embeds = outputs.text_embeds
+
+                    # Normalize
+                    image_embeds = image_embeds / (
+                        image_embeds.norm(p=2, dim=-1, keepdim=True) + 1e-8
+                    )
+                    text_embeds = text_embeds / (
+                        text_embeds.norm(p=2, dim=-1, keepdim=True) + 1e-8
+                    )
+
+                    score = (image_embeds @ text_embeds.T)[0, 0].item()
+                    scores.append(score)
+
+            final_score = sum(scores) / len(scores) if scores else 0.0
+
             # Cleanup
             model.cpu()
-            del model, inputs
-            
+            del model
+
         except Exception as e:
-            score = 0.0
+            final_score = 0.0
             print(f"CLIP error: {str(e)}")
-        
-        score_str = f"CLIP Score: {score:.4f}"
+
+        score_str = f"CLIP Score: {final_score:.4f}"
         print(score_str)
-        
-        return (score, score_str)
+
+        return (final_score, score_str)
 
 
 NODE_CLASS_MAPPINGS = {
